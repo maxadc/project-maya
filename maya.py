@@ -4155,6 +4155,36 @@ def cached_generator():
     return m.group(1).strip() if m else None
 
 
+def drop_stale_cache(conf) -> None:
+    """A build folder whose CMake cache was written from another place - the project folder was renamed or moved -
+    stops CMake before anything compiles: "The current CMakeCache.txt directory ... is different".  Such a cache and
+    the compiler's working files that hang on it are thrown away, so the configure runs as if the build folder were
+    new; the engines already compiled in it stay and are rebuilt only when they are needed again."""
+    try:
+        sdir, bdir = Path(conf[conf.index("-S") + 1]), Path(conf[conf.index("-B") + 1])
+    except (ValueError, IndexError):
+        return
+    cache = bdir / "CMakeCache.txt"
+    if not cache.exists():
+        return
+    text = cache.read_text(errors="replace")
+
+    def made_in(key):
+        m = re.search(rf"^{key}:INTERNAL=(.*)$", text, re.M)   # CMAKE_HOME_DIRECTORY / CMAKE_CACHEFILE_DIR: old paths
+        return m.group(1).strip() if m else None
+
+    def same(a, b):                                     # the paths CMake wrote vs the ones used right here
+        return bool(a) and os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(str(b)))
+
+    home, built = made_in("CMAKE_HOME_DIRECTORY"), made_in("CMAKE_CACHEFILE_DIR")
+    if (home and not same(home, sdir)) or (built and not same(built, bdir)):
+        cache.unlink(missing_ok=True)
+        for d in [bdir] + [p for p in bdir.iterdir() if p.is_dir()]:
+            shutil.rmtree(d / "CMakeFiles", ignore_errors=True)     # the objects + their .d files name the old paths
+        say("  The build folder is from before the folder was renamed: its old CMake cache is dropped and "
+            "everything is configured again")
+
+
 def arch_setting(archs) -> str:
     """CMAKE_CUDA_ARCHITECTURES for these GPUs: the compute capabilities of the cards choose_gpus() took, by name -
     never "native", which also builds for every other card in the PC (a Quadro P400 display card beside V100s: sm_61,
@@ -4341,6 +4371,7 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     the install folder, whose last lines are printed when the step stops (S.BuildLog).  MAYA_BUILD_OUTPUT=full, or
     --full-build-output: every line on the screen as it comes, no log."""
     full = S.full_build_output()
+    drop_stale_cache(conf)                              # a renamed or moved project folder leaves a cache CMake refuses
     bat = None
     feats = S.win_simd_features() if WIN and not S.ARM else []
     if feats and "-S" in conf and not any(str(c).startswith("-DMAYA_WIN_CPU_FEATURES=") for c in conf):

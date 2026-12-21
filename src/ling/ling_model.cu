@@ -319,6 +319,15 @@ static void note_dense_converted(const maya::TensorInfo& t) {
                  "(the format the kernels read)\n", t.name.c_str(), std::string(t.type_name()).c_str());
 }
 
+// One line, the first time a 32-value legacy block matrix (Q4_0 / Q4_1 / Q5_0 / Q5_1: a K-quant mix leaves an MLA
+// model's attn_k_b in one of them) is turned into Q8_0.
+static void note_legacy_converted(const maya::TensorInfo& t) {
+    static std::atomic<bool> said{false};
+    if (said.exchange(true)) return;
+    std::fprintf(stderr, "ling load: %s is %s - a 32-value block type the kernels do not read: it is quantised to "
+                 "Q8_0 as it loads\n", t.name.c_str(), std::string(t.type_name()).c_str());
+}
+
 void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
                                const std::map<std::string, const maya::TensorInfo*>& want) {
     set_dev(g.dev);
@@ -342,11 +351,24 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         CK(cudaStreamSynchronize(g.s));   // (q ends here)
         return (const uint8_t*) p;
     };
+    // a Q4_0 / Q4_1 / Q5_0 / Q5_1 matrix: its values (ggml's dequantizer), then Q8_0 rows - the types the kernels read
+    auto dev_q8_legacy = [&](const maya::TensorInfo& t, int k) -> const uint8_t* {
+        note_legacy_converted(t);
+        const std::vector<uint8_t> q =
+            ling::dense::legacy_to_q8_0((int) t.type, gf.tensor_data(t), t.elements(), (uint64_t) k, t.name);
+        void* p = dev_alloc(g, q.size());
+        CK(cudaMemcpyAsync(p, q.data(), q.size(), cudaMemcpyHostToDevice, g.s));
+        CK(cudaStreamSynchronize(g.s));   // (q ends here)
+        return (const uint8_t*) p;
+    };
     auto dev_mat = [&](const maya::TensorInfo& t, int k, int n) -> Mat {
         expect_shape(t, {k, n});
         Mat m;
         if (ling::dense::is_float_type((int) t.type)) {
             m.p = dev_q8(t, k);
+            m.type = ling::dense::kQ8_0;
+        } else if (ling::dense::is_legacy_type((int) t.type)) {
+            m.p = dev_q8_legacy(t, k);
             m.type = ling::dense::kQ8_0;
         } else {
             if (!iq::mv_supported((int) t.type))

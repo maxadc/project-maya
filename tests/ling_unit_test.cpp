@@ -7,6 +7,7 @@
 //   6. DirectGgufReader O_DIRECT + buffered + deterministic fallback + /dev/shm tmpfs
 //   7. GGUF fingerprint: same size + same first 64 KiB but different quant bytes / tensor table never collide
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
+//   9. Legacy 32-value block matrices (Q4_0 / Q4_1 / Q5_0 / Q5_1) -> Q8_0 at load (ling_dense.hpp)
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
@@ -745,6 +746,93 @@ static void test_dense_to_q8_0() {
     std::printf("PASS test_dense_to_q8_0\n");
 }
 
+// Q4_0 / Q4_1 / Q5_0 / Q5_1 dense matrices (a K-quant mix leaves an MLA model's attn_k_b in one of them, e.g. Q5_0 in
+// Ling-3.2-air's Q4_K_M) are decoded with ggml's layout and become Q8_0 rows while the model loads.
+static void test_legacy_dense_to_q8_0() {
+    namespace D = ling::dense;
+    EXPECT(D::is_legacy_type(D::kQ4_0) && D::is_legacy_type(D::kQ4_1) && D::is_legacy_type(D::kQ5_0) &&
+               D::is_legacy_type(D::kQ5_1),
+           "Q4_0, Q4_1, Q5_0 and Q5_1 are the 32-value legacy block types");
+    EXPECT(!D::is_legacy_type(D::kF16) && !D::is_legacy_type(D::kQ8_0) && !D::is_legacy_type(12),
+           "F16, Q8_0 and Q4_K are not");
+    EXPECT(D::legacy_block_bytes(D::kQ4_0) == 18 && D::legacy_block_bytes(D::kQ4_1) == 20 &&
+               D::legacy_block_bytes(D::kQ5_0) == 22 && D::legacy_block_bytes(D::kQ5_1) == 24,
+           "the legacy blocks' bytes (18 / 20 / 22 / 24 for 32 values)");
+
+    // two rows of 64 values, two blocks a row; d and m exact in F16 so every expected value is exact in F32
+    const uint64_t rows = 2, k = 64;
+    const size_t nval = (size_t) (rows * k);
+    auto throws = [&](auto&& fn) {
+        try { fn(); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    bool layout_ok = true, values_ok = true, q8_ok = true, zero_ok = true;
+    const std::vector<uint8_t> zero34(34, 0);
+    for (int type : {D::kQ4_0, D::kQ4_1, D::kQ5_0, D::kQ5_1}) {
+        const bool five = type == D::kQ5_0 || type == D::kQ5_1, minus = type == D::kQ5_0 || type == D::kQ4_0;
+        const size_t bb = D::legacy_block_bytes(type);
+        const float d = 0.25f, m = -0.125f;
+        const uint16_t dh = D::f32_to_f16(d), mh = D::f32_to_f16(m);
+        std::vector<uint8_t> src((size_t) (rows * (k / 32)) * bb);
+        std::vector<float> want(nval);
+        for (uint64_t b = 0; b < rows * (k / 32); ++b) {   // block b: row b / 2, block b % 2
+            uint8_t* blk = src.data() + (size_t) b * bb;
+            uint8_t qs[16], qh[4];
+            for (int j = 0; j < 16; ++j) qs[j] = (uint8_t) (0x10 * ((j * 5 + (int) b) & 0x0f) + ((j * 3 + (int) b) & 0x0f));
+            uint32_t qh_w = 0;
+            for (int j = 0; j < 4; ++j) {
+                qh[j] = (uint8_t) (0xa5 ^ (j * 0x11) ^ (int) b);
+                qh_w |= (uint32_t) qh[j] << (8 * j);
+            }
+            std::memcpy(blk, &dh, 2);
+            size_t o = 2;
+            if (type == D::kQ4_1 || type == D::kQ5_1) { std::memcpy(blk + o, &mh, 2); o += 2; }
+            if (five) { std::memcpy(blk + o, qh, 4); o += 4; }
+            std::memcpy(blk + o, qs, 16);
+            if (o + 16 != bb) layout_ok = false;
+            // ggml's value j: nibble j (low for 0..15, high for 16..31) | 5th bit j, minus 8 / 16 or d q + m
+            for (int j = 0; j < 32; ++j) {
+                int q = j < 16 ? (qs[j] & 0x0f) : (qs[j - 16] >> 4);
+                if (five) q |= (int) ((qh_w >> j) & 1u) << 4;
+                want[(size_t) (b * 32 + j)] = minus ? d * (float) (q - (five ? 16 : 8)) : d * (float) q + m;
+            }
+        }
+        for (uint64_t b = 0; b < rows * (k / 32); ++b) {
+            float got[32];
+            D::legacy_block_to_f32(type, src.data() + (size_t) b * bb, got);
+            for (int j = 0; j < 32; ++j)
+                if (got[j] != want[(size_t) (b * 32 + j)]) values_ok = false;
+        }
+        const std::vector<uint8_t> q = D::legacy_to_q8_0(type, src.data(), nval, k, "legacy");
+        if (q.size() != D::q8_0_bytes(rows, k)) q8_ok = false;
+        for (size_t i = 0; i < nval && q.size() == D::q8_0_bytes(rows, k); ++i) {
+            const uint8_t* blk = &q[(i / 32) * 34];   // two blocks a row: block index i / 32
+            uint16_t qdh;
+            std::memcpy(&qdh, blk, 2);
+            const float dq = D::f16_to_f32(qdh);
+            if (std::fabs(dq * (float) (int8_t) blk[2 + i % 32] - want[i]) > 0.57f * dq + 1e-6f) q8_ok = false;
+        }
+        // a block of zeros decodes to zeros (and Q8_0 writes 34 zero bytes)
+        std::vector<uint8_t> zb(bb, 0), zq(34, 0xff);
+        D::legacy_block_to_f32(type, zb.data(), want.data());
+        bool zs = true;
+        for (int j = 0; j < 32; ++j) zs = zs && want[(size_t) j] == 0.0f;
+        D::quantize_block_q8_0(want.data(), zq.data());
+        if (!zs || std::memcmp(zq.data(), zero34.data(), 34) != 0) zero_ok = false;
+    }
+    EXPECT(layout_ok, "the blocks are d [, m] [, qh[4]] qs[16]: 18 / 20 / 22 / 24 bytes");
+    EXPECT(values_ok, "every legacy value as ggml's dequantize_row_* reads it");
+    EXPECT(q8_ok, "the Q8_0 rows hold the legacy values within half a Q8_0 step (plus the F16 scale's rounding)");
+    EXPECT(zero_ok, "an all-zero legacy block is zeros, and Q8_0 writes 34 zero bytes for it");
+
+    std::vector<uint8_t> some((size_t) (rows * (k / 32)) * 22, 0);
+    EXPECT(throws([&] { D::legacy_to_q8_0(D::kF32, some.data(), nval, k, "f32"); }), "a full-precision type is not a legacy one");
+    EXPECT(throws([&] { D::legacy_to_q8_0(D::kQ5_0, some.data(), 40, 40, "bad_k"); }),
+           "legacy rows that are not a multiple of 32 values are refused");
+    EXPECT(throws([&] { D::legacy_to_q8_0(D::kQ5_0, some.data(), 48, k, "ragged"); }), "ragged rows are refused");
+    std::printf("PASS test_legacy_dense_to_q8_0\n");
+}
+
 // A staged expert set of a long prompt block: one hot expert can have more rows than the set scratch holds
 // (P x n_used); the tiles must cover every token once and never hold more than that (5000-token prompt crash)
 static void test_moe_tiles_bound_rows() {
@@ -833,6 +921,7 @@ int main() {
     test_split_gguf_fingerprint();
     test_gguf_fingerprint_depth();
     test_dense_to_q8_0();
+    test_legacy_dense_to_q8_0();
     test_moe_tiles_bound_rows();
     test_drafting_values();
     test_kv_reuse_plan();

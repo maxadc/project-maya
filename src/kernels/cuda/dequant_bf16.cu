@@ -75,6 +75,18 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
+    } else if constexpr (TYPE == 10) {                             // Q2_K: scales[16] qs[64] d dmin
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, n = gi / 4, j = gi % 4;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const uint8_t* q = b + 16 + n * 32;
+        const int shift = 2 * j;
+        const int is = n * 8 + j * 2;
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t s = b[is + half];
+            const float dl = d * (float) (s & 0xF), ml = dmin * (float) (s >> 4);
+            for (int l = 0; l < 16; ++l) put(out, l + 16 * half, dl * (float) ((q[l + 16 * half] >> shift) & 3) - ml);
+        }
     } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
@@ -254,6 +266,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 6: block_elems = 32; block_bytes = 22; return true;
     case 8: block_elems = 32; block_bytes = 34; return true;
     case 20: block_elems = 32; block_bytes = 18; return true;
+    case 10: block_elems = 256; block_bytes = 84; return true;
     case 11: block_elems = 256; block_bytes = 110; return true;
     case 12: block_elems = 256; block_bytes = 144; return true;
     case 13: block_elems = 256; block_bytes = 176; return true;
@@ -281,6 +294,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 2: MAYA_DQ(2);
     case 6: MAYA_DQ(6);
     case 8: MAYA_DQ(8);
+    case 10: MAYA_DQ(10);
     case 11: MAYA_DQ(11);
     case 12: MAYA_DQ(12);
     case 13: MAYA_DQ(13);

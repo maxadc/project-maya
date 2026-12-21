@@ -508,7 +508,9 @@ def main() -> int:
     if a.without and (any(n in [p.name for p in shards] for n in a.without) or
                       any(not re.search(r"-of-%05d\.gguf$" % split, n) for n in a.without)):
         raise SystemExit("--without %s: not shards of this %d-shard split left out" % (" ".join(a.without), split))
-    if split != len(gs) + len(a.without):
+    if split != len(gs) + len(a.without) + len(side):
+        # (a set whose split counts its Engram shard - the "00006 of 6" that is the tables' own GGUF, architecture
+        #  deepseek41-engram: it is one of the split's shards, read below for the tables)
         counts = sorted({m.group(1) for m in (re.search(r"-of-(\d{5})\.gguf$", p.name) for p in shards) if m})
         raise SystemExit("%s: %d of the %d shards are here" % (model, len(shards), split) if len(counts) < 2 else
                          "%s: the shards of more than one GGUF split (-of-%s): name the model's own with --shards" %
