@@ -92,6 +92,8 @@ const char * const USAGE =
     "  --ablate-default on|off  on (default when --ablate is given): every request projects it; off: only ablate=1\n"
     "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
     "  --ablate-scale F         projection strength (default: file's maya.ablate.scale, else 1)\n"
+    "  --ablate-input on|off    off: also project the direction out of the token embedding before layer 0\n"
+    "  --ablate-output on|off   off: also project it out of the final head read, before the LM head\n"
     "  --ids ID,... | --tokens F  one-shot greedy/sampled run\n"
     "  -n, --n-predict N        tokens to write (default 16)\n"
     "  --dump-logits F          write the logits rows (u32 n_vocab, u32 0, then float32 rows)\n"
@@ -139,6 +141,8 @@ struct args {
     bool        ablate_default = true;
     int         ablate_layer = -1;
     double      ablate_scale = 0.0;
+    bool        ablate_input = false;
+    bool        ablate_output = false;
     bool        ids_mode = false;
     std::string ids_text, ids_flag;
     int64_t     n_predict = 16;
@@ -393,6 +397,9 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--ablate-scale needs a number above 0";
             }
             a.ablate_scale = sc;
+        } else if (f == "--ablate-input" || f == "--ablate-output") {
+            if (!value(v) || (v != "on" && v != "off")) { return f + " needs on or off"; }
+            (f == "--ablate-input" ? a.ablate_input : a.ablate_output) = (v == "on");
         } else if (f == "--draft-ids" || f == "--cal-file" ||
                    f == "--profile" || f == "--vram-reserve-mib" ||
                    f == "--dflash" || f == "--control-vector" || f == "--control-vector-scaled" ||
@@ -837,6 +844,9 @@ int run(int argc, char ** argv) {
         }
     }
 
+    if (a.ablate_file.empty() && (a.ablate_input || a.ablate_output)) {
+        return fail("--ablate-input / --ablate-output need --ablate FILE", 1);
+    }
     bool ablate_loaded = false;
     if (!a.ablate_file.empty()) {
         try {
@@ -844,8 +854,10 @@ int run(int argc, char ** argv) {
                 return fail("this backend cannot project a refusal direction out", 1);
             }
             nc::steer_load_options o;
-            o.layer = a.ablate_layer;
-            o.scale = a.ablate_scale;
+            o.layer  = a.ablate_layer;
+            o.scale  = a.ablate_scale;
+            o.input  = a.ablate_input;
+            o.output = a.ablate_output;
             std::vector<std::string> notes;
             const nc::steer_table t = nc::load_refusal_direction(a.ablate_file, o, (int64_t) hp.n_layer,
                                                                  (int64_t) hp.n_embd, &notes);
@@ -854,8 +866,12 @@ int run(int argc, char ** argv) {
                 say("maya-nemochonk: WARNING - " + n);
             }
             ablate_loaded = true;
+            std::string extra;
+            if (a.ablate_input) { extra += " input"; }
+            if (a.ablate_output) { extra += " output"; }
             say("maya-nemochonk: refusal direction " + nc::describe_steer(t) + " from " + a.ablate_file + ", scale " +
-                strf("%g", (double) t.scale[0]) + "; INFO ablate=1 ablate_default=" +
+                strf("%g", (double) t.scale[0]) + (extra.empty() ? "" : " (also projecting:" + extra + " )") +
+                "; INFO ablate=1 ablate_default=" +
                 (a.ablate_default ? "1" : "0") +
                 (a.ablate_default ? " (every request projects it)" : " (only a request with ablate=1)"));
         } catch (const std::exception & e) {

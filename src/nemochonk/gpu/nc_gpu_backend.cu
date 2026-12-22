@@ -22188,6 +22188,8 @@ class cuda_backend final : public backend {
             NCCK(cudaMemcpy(d.ablate_dir, table.dir.data(), bytes, cudaMemcpyHostToDevice));
         }
         ablate_scale_ = table.scale;
+        ablate_input_ = table.project_input;
+        ablate_output_ = table.project_output;
         ablate_set_ = true;
     }
     void clear_steer(steer_kind kind) override {
@@ -22201,6 +22203,8 @@ class cuda_backend final : public backend {
             }
         }
         ablate_scale_.clear();
+        ablate_input_ = false;
+        ablate_output_ = false;
         ablate_set_ = false;
     }
 
@@ -23203,6 +23207,8 @@ class cuda_backend final : public backend {
     bool layer_graph_oom_ = false;
     bool mtp_graph_oom_ = false;
     bool               ablate_set_ = false;
+    bool               ablate_input_ = false;   // --ablate-input on: project before layer 0's reads
+    bool               ablate_output_ = false;  // --ablate-output on: project the head read before the LM head
     std::vector<float> ablate_scale_;
     std::vector<float> ablate_cap_buf_;
     std::vector<float> ablate_cap_streams_;
@@ -28844,6 +28850,14 @@ class cuda_backend final : public backend {
             capture_gpu_streams(l.di, w.streams,
                                 cap_mode == ablate_capture_mode::read ? m_.layers[il].hc_attn_read : nullptr, T, st);
         }
+        // (--ablate-input on) the wide residual streams are seeded with the token embedding, which the per-layer
+        // write projections below never touch: take the direction out of that seed once, before layer 0 reads the
+        // streams, so its component cannot ride through every layer. w.streams is [T][S][E], i.e. T*S rows of E.
+        // Under a capture run do_ablate is false, so the read-out stays raw for tools/ablate_fit.py.
+        if (do_ablate && ablate_input_ && il == 0 && !ablate_scale_.empty()) {
+            launch_ablate_project(w.streams, devs_[(size_t) l.di].ablate_dir, (int) (T * (int64_t) S_),
+                                  ablate_scale_[0], st);
+        }
         const bool helper_early = (l.ffn == ffn_kind::moe && l.has_helper && mixed_overlap_);
         const bool prefill_early_cand = (l.ffn == ffn_kind::moe && !helper_early && !can_cpu_moe_early(l, T) &&
                                          !capturing && !layer_ablate && can_cpu_moe_prefill_early(l, T));
@@ -30631,6 +30645,12 @@ class cuda_backend final : public backend {
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 Workspace & w = d.ws;
                 cudaSetDevice(d.runtime);
+                // (--ablate-input on) TP: every member holds the same seeded streams, so project them on every
+                // member at layer 0, matching the single-device run_layer path and the CPU reference.
+                if (do_ablate && ablate_input_ && il == 0 && !ablate_scale_.empty()) {
+                    launch_ablate_project(w.streams, d.ablate_dir, (int) (T * (int64_t) S_), ablate_scale_[0],
+                                          d.stream);
+                }
                 if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
                     wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), d.stream>>>(
                         w.streams, l.hc_attn_read, l.attn_norm, w.x,
@@ -31037,6 +31057,12 @@ class cuda_backend final : public backend {
                 DevCtx & d = devs_[(size_t) di];
                 cudaSetDevice(d.runtime);
                 launch_wide_read(d.ws, d.hc_head_read_tp, d.output_norm_tp, d.ws.hidden, T, d.stream);
+                // (--ablate-output on) TP head: each member holds the full head read, so project it on every member
+                // before the MTP / verify-window copies, matching the single-device path and the CPU reference.
+                if (do_ablate && ablate_output_ && !ablate_scale_.empty()) {
+                    launch_ablate_project(d.ws.hidden, d.ablate_dir + (size_t) (n_layer_ - 1) * (size_t) E_, T,
+                                          ablate_scale_[n_layer_ - 1], d.stream);
+                }
                 if (mtp_) {
                     if (save_vw && di < (int) vw_last_h_tp_.size() && vw_last_h_tp_[(size_t) di]) {
                         NCCK(cudaMemcpyAsync(vw_last_h_tp_[(size_t) di], d.ws.hidden, (size_t) T * E_ * sizeof(float),
@@ -31464,9 +31490,18 @@ class cuda_backend final : public backend {
         }
     }
 
-    void run_pipe_head_ops(SeqGpu & st, int T, logits_mode lmode, bool want_argmax, bool save_vw, cudaStream_t s0) {
+    void run_pipe_head_ops(SeqGpu & st, int T, logits_mode lmode, bool want_argmax, bool save_vw, bool do_ablate,
+                           cudaStream_t s0) {
         DevCtx & d = devs_[0];
         launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, T, s0);
+        // (--ablate-output on) the head read is the last place the direction reaches the logits and the per-layer
+        // writes do not cover it. Projected before the MTP / verify-window copies below, so a drafter proposes from
+        // the projected state and agrees with the projected trunk. do_ablate is part of the graph key, so a captured
+        // head bakes this in or leaves it out with the rest of the pass.
+        if (do_ablate && ablate_output_ && !ablate_scale_.empty()) {
+            launch_ablate_project(d.ws.hidden, d.ablate_dir + (size_t) (n_layer_ - 1) * (size_t) E_, T,
+                                  ablate_scale_[n_layer_ - 1], s0);
+        }
         if (save_vw && vw_last_h_) {
             NCCK(cudaMemcpyAsync(vw_last_h_, d.ws.hidden, (size_t) T * E_ * sizeof(float),
                                  cudaMemcpyDeviceToDevice, s0));
@@ -31667,7 +31702,7 @@ class cuda_backend final : public backend {
                               il, do_ablate, false, ablate_capture_mode::writes);
                 }
                 if (need_head) {
-                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
+                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, do_ablate, d0.stream);
                 }
                 NCCK(cudaStreamEndCapture(d0.stream, &lgr));
                 NCCK(cudaGraphInstantiate(&ent.lead_exec, lgr, 0));
@@ -31727,7 +31762,7 @@ class cuda_backend final : public backend {
                                   false, false, il, do_ablate, false, ablate_capture_mode::writes);
                     }
                     if (si + 1 == pipe_segs_.size() && fuse_head) {
-                        run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d.stream);
+                        run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, do_ablate, d.stream);
                     }
                     NCCK(cudaStreamEndCapture(d.stream, &gr));
                     NCCK(cudaGraphInstantiate(&ent.execs[si], gr, 0));
@@ -31738,7 +31773,7 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d0.runtime);
                     cudaGraph_t gr = nullptr;
                     NCCK(cudaStreamBeginCapture(d0.stream, cudaStreamCaptureModeRelaxed));
-                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
+                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, do_ablate, d0.stream);
                     NCCK(cudaStreamEndCapture(d0.stream, &gr));
                     NCCK(cudaGraphInstantiate(&ent.head_exec, gr, 0));
                     NCCK(cudaGraphDestroy(gr));
@@ -31943,7 +31978,7 @@ class cuda_backend final : public backend {
                             launch_gemm(cw, nl.ffn_up_shexp, cw.ffn_in, (int) E_, cw.buf_a, (int) Fx_, T, false, cur_st, /*relu2=*/true);
                             launch_gemm(cw, nl.ffn_down_shexp, cw.buf_a, (int) Fx_, cw.ffn_out, (int) E_, T, false, cur_st);
                         } else if (fuse_head) {
-                            run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, cur_st);
+                            run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, do_ablate, cur_st);
                         }
                     };
                     if (layer_graph_oom_) {
@@ -32078,6 +32113,13 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d.runtime);
                 }
                 launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, T, st0);
+                // (--ablate-output on) the un-graphed head: same projection as run_pipe_head_ops, before the MTP /
+                // verify-window copies so a drafter proposes from the projected state. A graphed head already
+                // baked it in during capture (do_ablate is part of the graph key).
+                if (do_ablate && ablate_output_ && !ablate_scale_.empty()) {
+                    launch_ablate_project(d.ws.hidden, d.ablate_dir + (size_t) (n_layer_ - 1) * (size_t) E_, T,
+                                          ablate_scale_[n_layer_ - 1], st0);
+                }
                 if (save_vw && vw_last_h_) {
                     NCCK(cudaMemcpyAsync(vw_last_h_, d.ws.hidden, (size_t) T * E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
                 }

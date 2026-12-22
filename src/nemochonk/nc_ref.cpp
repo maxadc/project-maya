@@ -881,6 +881,12 @@ struct ref_engine::impl {
                 }
             }
         }
+        // (--ablate-input on) the streams are seeded with the token embedding: a per-layer write's projection cannot
+        // remove what it never added, so the embedding's own component along the direction is taken out here, once,
+        // before the first layer reads the streams. The layout is [T][S][E], which steer_rows takes as T rows of S.
+        if (do_ablate && ablate_tbl.project_input) {
+            steer_rows(ablate_tbl, 0, streams.data(), T, S * E);
+        }
         std::vector<float> x((size_t) (T * E));
         std::vector<float> shortcut((size_t) (T * E));
         std::vector<float> mixer_out((size_t) (T * E));
@@ -975,6 +981,13 @@ struct ref_engine::impl {
         }, 1);
         std::vector<float> hidden((size_t) (T * E));
         rms_norm_rows(final_mixed.data(), output_norm, T, hidden.data());
+        // (--ablate-output on) the head read the LM head multiplies is the last place the direction can reach the
+        // logits, and the per-layer writes do not cover it: project it out here. This runs before the MTP draft
+        // head reads `hidden`, so a drafter proposes from the projected state and agrees with the projected trunk
+        // (the main layers still re-check every draft).
+        if (do_ablate && ablate_tbl.project_output) {
+            steer_rows(ablate_tbl, (int64_t) hp.n_layer - 1, hidden.data(), T, E);
+        }
 
         if (want != ref_logits::none) {
             const int64_t r0 = want == ref_logits::last ? T - 1 : 0;

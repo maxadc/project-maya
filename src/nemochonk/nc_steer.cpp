@@ -139,6 +139,8 @@ steer_table load_refusal_direction(const std::string & file, const steer_load_op
     t.kind   = steer_kind::ablation;
     t.n_embd = (int32_t) n_embd;
     t.add    = false;
+    t.project_input  = opt.input;
+    t.project_output = opt.output;
     t.dir.assign((size_t) (n_layer * n_embd), 0.0f);
     t.scale.assign((size_t) n_layer, (float) scale);
     for (int64_t l = 0; l < n_layer; ++l) {

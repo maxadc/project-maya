@@ -18,6 +18,8 @@ namespace nc {
 struct steer_load_options {
     int    layer = -1;   // 1-based direction.<layer> to load (-1: the file's only direction)
     double scale = 0.0;  // projection strength (0: file's maya.ablate.scale, else 1.0)
+    bool   input = false;   // also project the direction out of the token embedding before layer 0
+    bool   output = false;  // also project it out of the final head read, before the LM head
 };
 
 // Loads one refusal direction from a control vector GGUF and returns a steer_table covering all n_layer trunk blocks.

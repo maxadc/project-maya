@@ -120,9 +120,18 @@ def main() -> int:
         dir_gguf = AF.write_direction(d / "dir.gguf", r_vec, "NemoChonk-Tiny", "test", 2, scale=1.5)
 
         cpu_abl = None
+        cpu_io_on = None
         cpu_cap_writes = None
         cpu_cap_res = None
         cpu_cap_read = None
+
+        # --ablate-input / --ablate-output without --ablate is a configuration error, not a silent no-op.
+        bad = subprocess.run([a.engine, "--model", str(gguf), "--ids", "1", "-n", "0", "--kv", "f32",
+                              "--max-context", "64", "--backend", "cpu", "--dump-logits", str(d / "bad.bin"),
+                              "--ablate-input", "on"],
+                             capture_output=True, text=True)
+        assert bad.returncode != 0 and "need --ablate" in (bad.stderr + bad.stdout), \
+            f"--ablate-input without --ablate was not rejected (rc={bad.returncode}): {bad.stderr}"
 
         for be in run_backends:
             plain = dump_logits(a.engine, gguf, be, d / f"plain-{be}.bin")
@@ -139,6 +148,19 @@ def main() -> int:
             abl2 = dump_logits(a.engine, gguf, be, d / f"abl2-{be}.bin",
                                ["--ablate", str(dir_gguf), "--ablate-default", "on", "--ablate-scale", "0.5"])
             assert float(np.max(np.abs(abl2 - abl))) > 1e-4, f"{be}: --ablate-scale override had no effect"
+
+            # --ablate-input / --ablate-output: with the per-request switch still off they must be bit-identical to
+            # plain (they are an addition to the ablated pass, not a change to the default one), and with it on they
+            # must change the result - they cover the two places a per-layer write projection cannot reach.
+            io_off = dump_logits(a.engine, gguf, be, d / f"io-off-{be}.bin",
+                                 ["--ablate", str(dir_gguf), "--ablate-default", "off",
+                                  "--ablate-input", "on", "--ablate-output", "on"])
+            assert np.array_equal(plain, io_off), f"{be}: --ablate-input/--ablate-output changed default-off logits!"
+            io_on = dump_logits(a.engine, gguf, be, d / f"io-on-{be}.bin",
+                                ["--ablate", str(dir_gguf), "--ablate-default", "on",
+                                 "--ablate-input", "on", "--ablate-output", "on"])
+            diff_io = float(np.max(np.abs(io_on - abl)))
+            assert diff_io > 1e-4, f"{be}: --ablate-input/--ablate-output had no effect (maxdiff={diff_io})"
 
             # Capture modes: writes, res, read. Under capture, logits must match plain (probe not projected).
             for mode in ("writes", "res", "read"):
@@ -196,11 +218,16 @@ def main() -> int:
 
             if be == "cpu":
                 cpu_abl = abl
-                print(f"{be}: PASS (default-off exact, ablate maxdiff={diff_plain:.3e}, capture writes/res/read OK, serve OK)")
+                cpu_io_on = io_on
+                print(f"{be}: PASS (default-off exact, ablate maxdiff={diff_plain:.3e}, "
+                      f"input+output maxdiff={diff_io:.3e}, capture writes/res/read OK, serve OK)")
             else:
                 d_abl = float(np.max(np.abs(abl - cpu_abl)))
                 assert d_abl < 1e-3, f"{be}: ablated logits vs cpu maxdiff={d_abl}"
-                print(f"{be}: PASS (default-off exact, ablate vs cpu maxdiff={d_abl:.3e}, capture vs cpu OK, serve OK)")
+                d_io = float(np.max(np.abs(io_on - cpu_io_on)))
+                assert d_io < 1e-3, f"{be}: input+output ablated logits vs cpu maxdiff={d_io}"
+                print(f"{be}: PASS (default-off exact, ablate vs cpu maxdiff={d_abl:.3e}, "
+                      f"input+output vs cpu maxdiff={d_io:.3e}, capture vs cpu OK, serve OK)")
 
     return 0
 

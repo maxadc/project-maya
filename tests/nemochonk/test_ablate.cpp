@@ -151,6 +151,31 @@ void test_loader(const std::filesystem::path & dir) {
     check(std::fabs(t1.scale[0] - 1.375f) < 1e-6f && std::fabs(t1.scale[3] - 1.375f) < 1e-6f, "single: metadata scale");
     check(std::fabs(t1.dir[0] - 0.6f) < 1e-6f && std::fabs(t1.dir[1] - 0.8f) < 1e-6f, "single: normalized");
     check(std::fabs(t1.dir[12] - 0.6f) < 1e-6f && std::fabs(t1.dir[13] - 0.8f) < 1e-6f, "single: broadcast all layers");
+    check(!t1.project_input && !t1.project_output, "single: input/output projection off unless asked for");
+
+    // --ablate-input / --ablate-output reach the loaded table, and steer_rows applies them to a [T][S][E] stream
+    // block (the token-embedding seed), i.e. row_len = S * n_embd projects every sub-row of every row.
+    {
+        nc::steer_load_options opt_io;
+        opt_io.scale  = 1.0;
+        opt_io.input  = true;
+        opt_io.output = true;
+        const nc::steer_table t_io = nc::load_refusal_direction(p1.string(), opt_io, 4, 4);
+        check(t_io.project_input && t_io.project_output, "single: input/output projection opt propagates");
+
+        std::vector<float> rows = {3.0f, 4.0f, 0.0f, 0.0f,    // row 0 / stream 0: along the direction
+                                   0.0f, 0.0f, 3.0f, 4.0f,    // row 0 / stream 1: orthogonal to it
+                                   6.0f, 8.0f, 0.0f, 0.0f,    // row 1 / stream 0: along the direction
+                                   0.0f, 0.0f, 5.0f, 6.0f};   // row 1 / stream 1: orthogonal to it
+        nc::steer_rows(t_io, 0, rows.data(), 2, 8);
+        check(std::fabs(rows[0]) < 1e-6f && std::fabs(rows[1]) < 1e-6f, "steer_rows: stream row projected out");
+        check(std::fabs(rows[4]) < 1e-6f && std::fabs(rows[6] - 3.0f) < 1e-6f &&
+              std::fabs(rows[7] - 4.0f) < 1e-6f,
+              "steer_rows: orthogonal stream row untouched");
+        check(std::fabs(rows[8]) < 1e-6f && std::fabs(rows[9]) < 1e-6f, "steer_rows: second row projected out");
+        check(std::fabs(rows[14] - 5.0f) < 1e-6f && std::fabs(rows[15] - 6.0f) < 1e-6f,
+              "steer_rows: second row's orthogonal stream untouched");
+    }
 
     // Multi-layer candidates file (1..4 inclusive, including direction.4 == n_layer).
     const auto pm = dir / "candidates.gguf";

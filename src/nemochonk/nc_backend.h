@@ -152,6 +152,13 @@ struct steer_table {
     steer_kind         kind   = steer_kind::control_vector;
     int32_t            n_embd = 0;      // floats in one direction row
     bool               add    = false;  // control vectors: add the row (h += scale * dir) instead of projecting it
+    // Ablation only (both off unless the engine's --ablate-input/--ablate-output say otherwise): the two places a
+    // direction reaches that the per-layer writes do not - the token embedding that seeds the wide residual streams,
+    // and the final head read the LM head takes its input from. A write's projection cannot remove what an earlier
+    // write did not add, so without these the embedding's own component along the direction rides through every
+    // layer and re-enters the logits at the head.
+    bool project_input  = false;
+    bool project_output = false;
     std::vector<float> dir;             // one row per layer, n_embd floats each: the unit direction or the value
     std::vector<float> scale;           // one per layer: 0 = the layer is not steered
 };
