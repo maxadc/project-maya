@@ -3618,6 +3618,28 @@ void add(float* y, const float* x, size_t n, cudaStream_t s) {
     add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(y, x, n);
     check("add");
 }
+// refusal ablation: each row loses its component along r (a block to a row: the dot is reduced in shared memory)
+__global__ void ablate_project_kernel(float* y, int T, int dim, const float* __restrict__ r, float scale) {
+    const int t = (int) blockIdx.x;
+    if (t >= T) return;
+    float* const row = y + (size_t) t * (size_t) dim;
+    __shared__ float sm[256];
+    float dot = 0.0f;
+    for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x) dot += row[i] * r[i];
+    sm[threadIdx.x] = dot;
+    __syncthreads();
+    for (int w = (int) blockDim.x / 2; w > 0; w >>= 1) {
+        if ((int) threadIdx.x < w) sm[threadIdx.x] += sm[threadIdx.x + w];
+        __syncthreads();
+    }
+    const float k = scale * sm[0];
+    for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x) row[i] -= k * r[i];
+}
+void ablate_project(float* y, int T, int dim, const float* r, float scale, cudaStream_t s) {
+    if (y == nullptr || r == nullptr || T <= 0 || dim <= 0 || scale == 0.0f) return;
+    ablate_project_kernel<<<(unsigned) T, 256, 0, s>>>(y, T, dim, r, scale);
+    check("ablate_project");
+}
 void addmul(float* y, const float* x, const float* w, size_t n, cudaStream_t s) {
     addmul_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(y, x, w, n);
     check("addmul");

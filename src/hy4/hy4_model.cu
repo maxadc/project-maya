@@ -29,6 +29,8 @@
 #include "hy4_ring.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
+#include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: ablate_fit.py's read-out)
+#include "../ds4/ds4_ablate.hpp"        // refusal direction file (control vector / adapter) + load_direction
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
@@ -608,6 +610,11 @@ struct Model::Impl {
     std::vector<Layer> L;
     std::vector<Gpu> G;
     int head_gpu = 0;
+    // refusal ablation (Options::ablate): the direction on the device, its scale, loaded and whether the passes
+    // project it now (set_ablate; the serve loop keeps a conversation's caches and its setting together)
+    bool abl_loaded = false, abl_on = false;
+    float abl_scale = 1.0f;
+    float* abl_dev = nullptr;
     // Heterogeneous Lead + Expert-Helper parallel split (HY4_SPLIT_HELPER):
     // Fast GPU (hs_lead) holds all dense weights + head + drafter + KV (or F16 KV streaming ring) + hot experts;
     // Large-VRAM GPU (hs_peer) holds cold experts (all 20,992 when hs_peer_all=true so hot swaps need zero peer copy).
@@ -5930,6 +5937,18 @@ struct Model::Impl {
         return true;
     }
 
+    // refusal ablation: a trunk write gp.y [T][E] (the attention's or the FFN's output, before its post-mix) loses
+    // abl_scale * r (r . y) of every row when the passes project (abl_on); with MAYA_ABLATE_CAPTURE the write's last
+    // row is read out instead (tools/ablate_fit.py) - not projected.  The MTP block's layer (il = n_layer) and the
+    // DFly2 drafter are not projected: the trunk checks every draft, so the tokens kept are the ablated model's.
+    void ablate_write(float* y, int T, const Layer& l, cudaStream_t s) {
+        if (!abl_loaded || l.il < 0 || l.il >= g.n_layer) return;
+        if (maya::ablcap::on()) {
+            maya::ablcap::put(y, T, g.n_embd, s);
+            return;
+        }
+        if (abl_on) k::ablate_project(y, T, g.n_embd, abl_dev, abl_scale, s);
+    }
     // A trunk layer's attention half: the hyper-connections' pre-mix, the norm, attn_core, the post-mix
     // (tensor parallel: member tpm's partial output summed over the members - sync v - before the post-mix)
     bool attention(Layer& l, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1, unsigned v = 0) {
@@ -5953,6 +5972,7 @@ struct Model::Impl {
             all_reduce(tpm, gp, T, v, &l, 1);
             mark(tpm, gp, l.il, 2);
         }
+        ablate_write(gp.y, T, l, s);
         k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, s, dump || inject ? gp.cur : nullptr);
         if (dump || inject) {   // (the normed output where the read-outs look for it)
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
@@ -8594,6 +8614,7 @@ struct Model::Impl {
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
         if (!ffn_core(l, gp, T, err, v, xf_pre)) return false;   // (tensor parallel: its sum is ffn_core's)
         (void) tpm;
+        ablate_write(gp.y, T, l, s);
         k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, s, dump || inject ? gp.cur : nullptr);
         if (dump || inject) {
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
@@ -12511,9 +12532,38 @@ bool Model::load(const Options& o, std::string& err) {
     std::snprintf(buf, sizeof buf, "INFO warmed up in %.1f s (a prompt chunk, a token window, a draft%s)", t1 - t0,
                   m->vis ? ", a picture" : "");
     m->info.push_back(buf);
+    if (!o.ablate.empty() && !load_ablate(o.ablate, o.ablate_layer, o.ablate_scale, o.ablate_default, err))
+        return false;
     return measure() && measure_pc() && m->snap_setup(err) &&
            m->pp_init(err);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
 }
+
+bool Model::load_ablate(const std::string& path, int layer, float scale, bool on, std::string& err) {
+    std::vector<float> r;
+    std::string what;
+    if (!maya::ds4::ablate::load_direction(path, layer, m->g.n_layer, scale, r, what, err)) return false;
+    if ((int) r.size() != m->g.n_embd) {
+        err = path + ": direction of " + std::to_string(r.size()) + " values, the model's dim is " +
+              std::to_string(m->g.n_embd);
+        return false;
+    }
+    if (what.rfind("ds4:", 0) == 0) what = "maya-hy4:" + what.substr(4);   // (the same file formats, this engine)
+    if (m->abl_dev != nullptr) cudaFree(m->abl_dev);
+    m->abl_dev = nullptr;
+    if (cudaMalloc(&m->abl_dev, r.size() * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(m->abl_dev, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = path + ": the direction could not be copied to the GPU";
+        return false;
+    }
+    m->abl_scale = scale;
+    m->abl_loaded = true;
+    m->abl_on = on;
+    std::fprintf(stderr, "%s\n", what.c_str());
+    return true;
+}
+bool Model::ablate_loaded() const { return m->abl_loaded; }
+bool Model::ablate_default() const { return m->o.ablate_default; }
+void Model::set_ablate(bool on) { m->abl_on = on && m->abl_loaded; }
 
 bool Model::resumable(int64_t pos) const {
     // (the rows a forward from pos reads before it: its window's, and its indexer pool's first rows - hy4_ring.hpp)

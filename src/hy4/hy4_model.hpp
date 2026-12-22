@@ -81,6 +81,12 @@ struct Options {
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
     bool verbose = false;
+    // refusal ablation (--ablate): the direction from a control vector GGUF (maya.ablate.* metadata) or a rank-1
+    // abliteration adapter, projected out of the trunk's attention and FFN writes per request (set_ablate)
+    std::string ablate;           // --ablate FILE: the direction file (empty: none loaded)
+    int ablate_layer = 0;         // --ablate-layer N: which direction.N of a control vector (0: its default, 1 for one)
+    float ablate_scale = 0.0f;    // --ablate-scale F: the projection's strength (0: the file's maya.ablate.scale, else 1)
+    bool ablate_default = true;   // --ablate-default on|off: requests that leave `ablate` out project (on as before)
 };
 
 /// --drafting auto / on: the drafting a PC measured once is remembered by draft_file() in the line draft_key() names -
@@ -223,6 +229,16 @@ public:
     void vision_reads(long long& lent, long long& own) const;
     bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
     void set_images(std::vector<Image> images);
+
+    /// (Options::ablate) refusal ablation: a direction loaded once; set_ablate(on) makes the passes project it out of
+    /// the trunk's attention and FFN writes before their post-mix.  ablate_loaded: a direction is loaded;
+    /// ablate_default: the setting requests that leave `ablate` out get
+    bool ablate_loaded() const;
+    bool ablate_default() const;
+    void set_ablate(bool on);
+    /// Load the direction file (Options::ablate) - a control vector (direction.N) or a rank-1 adapter: r (unit), the
+    /// scale and `what` for the start line.  Called by load() for a non-empty Options::ablate
+    bool load_ablate(const std::string& path, int layer, float scale, bool on, std::string& err);
 
 private:
     struct Impl;

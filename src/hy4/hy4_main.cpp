@@ -487,6 +487,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_budget") r.think_budget = std::atoll(v.c_str());
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+        else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0 ? 1 : 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         // (keys this engine does not use are taken and ignored)
     }
@@ -1258,7 +1259,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
     Slots slots(m);
+    if (m.ablate_loaded()) slots.on = false;   // (a kept conversation was read with one ablation setting)
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
+    if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", m.ablate_default() ? 1 : 0);
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "maya hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
@@ -1271,6 +1274,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     Lines& in = *new Lines;
     in.start();
     std::vector<int> state;   // the tokens in the caches, positions 0 ..
+    int state_abl = -1;       // the ablation setting the caches were read with (0 / 1), -1: empty
     bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
     std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
     struct Unpin {   // (a pinned buffer unpinned before its vector frees it)
@@ -1318,9 +1322,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         const double t0 = now() * 1e3;
+        // refusal ablation (--ablate): does this request project?  (a request that leaves `ablate` out: the engine's
+        // --ablate-default; without a loaded direction nothing projects)
+        const bool abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : m.ablate_default());
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
         size_t from = 0;
         while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
+        if (state_abl != (int) abl) from = 0;   // (the caches were read with the other setting: read from 0)
         // (a picture before `from` in either the state or the request must be in both, at the same place)
         for (const Held& q : held)
             if (q.start < (long long) from &&
@@ -1387,6 +1395,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && in.stop.load()) cancel = true;
+        m.set_ablate(abl);
         for (size_t a = from; !cancel && a < r.ids.size();) {
             const int T = pp_body && a == from ? (int) (body - from)
                                                : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
@@ -1407,6 +1416,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
         }
         dirty = true;   // (the caches' conversation is a new one now)
+        state_abl = (int) abl;
         const double t1 = now() * 1e3;
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
@@ -2249,6 +2259,13 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--pack") o.pack = next();
+        else if (a == "--ablate") o.ablate = next();
+        else if (a == "--ablate-layer") o.ablate_layer = std::atoi(next().c_str());
+        else if (a == "--ablate-scale") o.ablate_scale = std::strtof(next().c_str(), nullptr);
+        else if (a == "--ablate-default") {
+            const std::string v = next();
+            o.ablate_default = !(v == "off" || v == "0" || v == "false");
+        }
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--gpus") o.gpus = parse_list(next());
